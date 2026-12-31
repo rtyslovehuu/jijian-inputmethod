@@ -1,0 +1,5 @@
+-keep class com.k2fsa.sherpa.onnx.Offline** { *; }
+-keep class com.k2fsa.sherpa.onnx.FeatureConfig { *; }
+-keep class com.k2fsa.sherpa.onnx.HomophoneReplacerConfig { *; }
+-keep class com.k2fsa.sherpa.onnx.*Config { *; }
+-keepclasseswithmembernames,includedescriptorclasses class * { native <methods>; }
