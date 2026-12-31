@@ -17,6 +17,28 @@ final class DownloadProgress {
  DownloadProgress(long bytes,long total,String message){
   this.bytes=bytes;this.total=total;this.message=message;
  }
+ // Only on explicit download, before ML Kit reattaches to a stale system job.
+ static void resetStale(Context context,RemoteModel model){
+  if(!(model instanceof TranslateRemoteModel))return;
+  String lang=((TranslateRemoteModel)model).getLanguage();
+  DownloadManager dm=context.getSystemService(DownloadManager.class);
+  if(dm==null)return;
+  try(Cursor c=dm.query(new DownloadManager.Query().setFilterByStatus(DownloadManager.STATUS_PAUSED))){
+   while(c!=null&&c.moveToNext()){
+    if(c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))!=DownloadManager.PAUSED_WAITING_TO_RETRY)continue;
+    long modified=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_LAST_MODIFIED_TIMESTAMP));
+    if(modified<=0||System.currentTimeMillis()-modified<180000L)continue;
+    String url=c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_URI));
+    if(url==null||!url.matches("https://redirector[.]gvt1[.]com/edgedl/translate/offline/v5/high/r[0-9]+/en_"+java.util.regex.Pattern.quote(lang)+"[.]zip"))continue;
+    long done=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
+    long size=c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
+    if(done>=0&&done<size){
+     dm.remove(c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID)));
+     return;
+    }
+   }
+  }catch(RuntimeException ignored){/* Leave recovery to the SDK on restricted devices. */}
+ }
  static DownloadProgress read(Context context,RemoteModel model){
   if(!(model instanceof TranslateRemoteModel))return null;
   String lang=((TranslateRemoteModel)model).getLanguage();

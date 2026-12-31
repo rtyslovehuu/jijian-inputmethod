@@ -80,7 +80,10 @@ final class ModelJob {
    });
    return;
   }
-  lastBytes=0;lastActivity=started;tick(id);request(id,0);
+  lastBytes=0;lastActivity=started;DownloadProgress.reader.execute(()->{
+   DownloadProgress.resetStale(app,model);
+   main.post(()->{if(generation==id){tick(id);request(id,0);}});
+  });
  }
  private long lastActivity,lastBytes;
  private boolean probing;
