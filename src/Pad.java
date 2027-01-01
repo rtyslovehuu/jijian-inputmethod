@@ -21,11 +21,28 @@ final class Pad extends View {
  Pad(Context c,Consumer<List<String>> update){
   super(c);this.update=update;setBackgroundColor(0xfffcfdff);pen.setColor(0xff425de5);pen.setStrokeWidth(3*getResources().getDisplayMetrics().density);pen.setStyle(Paint.Style.STROKE);pen.setStrokeCap(Paint.Cap.ROUND);pen.setStrokeJoin(Paint.Join.ROUND);
  }
- private int visibleFrom;
- private final Runnable fade=()->{visibleFrom=paths.size();invalidate();};
+ private final List<Long> times=new ArrayList<>();
+ private final List<Path> tails=new ArrayList<>();
+ private final List<Long> ends=new ArrayList<>();
+ private final Runnable fade=()->{
+  tails.addAll(paths);ends.addAll(times);((Keyboard)getContext()).acceptInk();
+ };
  protected void onDraw(Canvas canvas){
-  for(int i=visibleFrom;i<paths.size();i++)canvas.drawPath(paths.get(i),pen);
+  long now=android.os.SystemClock.uptimeMillis();
+  boolean anim=false;
+  for(int i=tails.size()-1;i>=0;i--){
+   long age=now-ends.get(i);
+   if(age>=1000){tails.remove(i);ends.remove(i);continue;}
+   pen.setAlpha((int)Math.min(255,(1000-age)*255/400));canvas.drawPath(tails.get(i),pen);anim=true;
+  }
+  for(int i=0;i<paths.size();i++){
+   long age=now-times.get(i);
+   if(age>=1000)continue;
+   pen.setAlpha((int)Math.min(255,(1000-age)*255/400));canvas.drawPath(paths.get(i),pen);anim=true;
+  }
+  pen.setAlpha(255);
   if(path!=null)canvas.drawPath(path,pen);
+  if(anim)postInvalidateOnAnimation();
  }
  private final List<Integer> starts=new ArrayList<>();
  private final RectF bounds=new RectF();
@@ -33,8 +50,8 @@ final class Pad extends View {
  private boolean busy,pending;
  boolean hasInk(){return !strokes.isEmpty();}
  void clearInk(){
-  sequence++;pending=false;removeCallbacks(read);removeCallbacks(fade);
-  paths.clear();strokes.clear();starts.clear();bounds.setEmpty();visibleFrom=0;
+  sequence++;pending=false;removeCallbacks(read);removeCallbacks(fade);pen.setAlpha(255);
+  paths.clear();strokes.clear();starts.clear();bounds.setEmpty();times.clear();
   stroke=null;path=null;invalidate();
  }
  private void measureInk(){
@@ -75,18 +92,18 @@ final class Pad extends View {
    }
    List<String> result=new ArrayList<>(next);
    if(group<starts.size())recognizeGroup(token,group+1,result);
-   else{update.accept(result);postDelayed(fade,650);finish();}
+   else{update.accept(result);postDelayed(fade,Math.max(80,lastUp+800-android.os.SystemClock.uptimeMillis()));finish();}
   });
  }
- protected void onDetachedFromWindow(){sequence++;removeCallbacks(read);removeCallbacks(fade);super.onDetachedFromWindow();}
+ protected void onDetachedFromWindow(){sequence++;removeCallbacks(read);removeCallbacks(fade);pen.setAlpha(255);super.onDetachedFromWindow();}
  static boolean split(long gap,boolean separate,float distance,int width){
-  return gap>680 || separate || (gap>340 && distance>width*.04f);
+  return gap>800 || separate || (gap>550 && distance>width*.04f);
  }
  public boolean onTouchEvent(MotionEvent e){
   int action=e.getActionMasked();if(e.getPointerCount()>1)return true;float x=e.getX(),y=e.getY();
-  if(action==MotionEvent.ACTION_DOWN){if((e.getEventTime()-lastUp>680||strokes.size()>=128)&&hasInk()&&!busy&&!((Keyboard)getContext()).inkText.isEmpty())((Keyboard)getContext()).finishInk();if(strokes.size()>=128||!isEnabled())return true;
+  if(action==MotionEvent.ACTION_DOWN){if((e.getEventTime()-lastUp>800||strokes.size()>=128)&&hasInk()&&!busy&&!((Keyboard)getContext()).inkText.isEmpty())((Keyboard)getContext()).acceptInk();if(strokes.size()>=128||!isEnabled())return true;
    if(!hasInk())((Keyboard)getContext()).markInkPosition();
-   pending=false;removeCallbacks(fade);removeCallbacks(read);sequence++;update.accept(Collections.emptyList());stroke=Ink.Stroke.builder();path=new Path();path.moveTo(x,y);path.lineTo(x+.1f,y);}
+   pending=false;removeCallbacks(fade);pen.setAlpha(255);removeCallbacks(read);sequence++;((Keyboard)getContext()).inkText="";stroke=Ink.Stroke.builder();path=new Path();path.moveTo(x,y);path.lineTo(x+.1f,y);}
   if(stroke==null)return true;
   if(action==MotionEvent.ACTION_CANCEL){stroke=null;path=null;invalidate();post(read);return true;}
   for(int i=0;i<e.getHistorySize();i++){float a=e.getHistoricalX(i),b=e.getHistoricalY(i);path.lineTo(a,b);stroke.addPoint(Ink.Point.create(a,b,e.getHistoricalEventTime(i)));}
@@ -96,8 +113,8 @@ final class Pad extends View {
    boolean separate=r.left>bounds.right+getWidth()*.11f && bounds.width()>getWidth()*.12f;
    if(hasInk()&&starts.size()<7&&split(gap,separate,r.left-bounds.right,getWidth())){
     starts.add(paths.size());
-    if(!separate)visibleFrom=paths.size();
+    
    }
-   lastUp=e.getEventTime();paths.add(path);measureInk();strokes.add(stroke.build());stroke=null;path=null;postDelayed(read,85);}return true;
+   lastUp=e.getEventTime();paths.add(path);times.add(lastUp);measureInk();strokes.add(stroke.build());stroke=null;path=null;postDelayed(read,85);}return true;
  }
 }

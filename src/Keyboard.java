@@ -27,10 +27,36 @@ public class Keyboard extends InputMethodService {
  };
  int session;
  final ClipboardManager.OnPrimaryClipChangedListener clipboardListener=this::capture;
+ void clipTask(Runnable job){
+  db.execute(()->{try{job.run();}catch(RuntimeException e){
+   cacheHandler.post(()->toast(e instanceof android.database.sqlite.SQLiteFullException?"存储空间不足，剪贴板写入失败":"剪贴板操作失败，请检查空间后重试"));
+  }});
+ }
+ Runnable pendingPaste;long pendingId;
+ void cancelPaste(){if(pendingPaste!=null)cacheHandler.removeCallbacks(pendingPaste);pendingPaste=null;}
+ void tapClip(long id,String text,TextView body){
+  if(pendingPaste!=null&&pendingId==id){
+   cancelPaste();int token=session;
+   clipTask(()->{
+    boolean marked=clips.marked(id);
+    cacheHandler.post(()->{
+     if(token!=session||!body.isAttachedToWindow())return;
+     PopupMenu menu=new PopupMenu(this,body);
+     menu.getMenu().add(marked?"取消密钥标记":"标记为密钥").setOnMenuItemClickListener(mi->{
+      clipTask(()->clips.mark(id,text,marked?0:1));offset=0;refresh();return true;
+     });menu.show();
+    });
+   });return;
+  }
+  if(pendingPaste!=null){Runnable old=pendingPaste;cancelPaste();old.run();}
+  pendingId=id;int token=session;
+  pendingPaste=()->{pendingPaste=null;if(token==session&&panel.equals("clips")&&!multi)send(text);};
+  cacheHandler.postDelayed(pendingPaste,ViewConfiguration.getDoubleTapTimeout());
+ }
  void capture(){
   if(secret||db.isShutdown())return;
   ClipData clip=Clips.current(this);if(clip==null)return;
-  db.execute(()->clips.capture(clip));
+  clipTask(()->clips.capture(clip));
  }
  void toast(String text){Toast.makeText(this,text,Toast.LENGTH_SHORT).show();}
  void settings(){startActivity(new Intent(this,Setup.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));}
@@ -48,12 +74,12 @@ public class Keyboard extends InputMethodService {
    public void onDone(){if(token==session){voice=null;voicePartial="";draw();}}
   });
   voicePartial="正在启动麦克风…";
-  voice.start();draw();
+  voice.start();
  }
  void switchPanel(String name){
   flush();suggests=null;panel=name;
   if(name.equals("keys"))numeric=false;
-  if(name.equals("clips")){capture();refresh();}else draw();
+  if(name.equals("clips")){clipTask(clips::remind);capture();refresh();}else draw();
  }
  void topBar(){
   LinearLayout r=row();
@@ -63,119 +89,63 @@ public class Keyboard extends InputMethodService {
   if(!keys&&!ink)key(r,"26键",()->switchPanel("keys"));
   if(!keys&&!ink&&!num)key(r,"数字",()->switchPanel("num"));
   if(num||panel.equals("faces"))key(r,"符号",()->switchPanel("sym"));
-  if(num&&!secret)key(r,"🎙",this::listen).setContentDescription("语音输入");
+  if(num&&!secret)holdVoice(key(r,"🎙",()->toast("按住说话")),null);
+  if(!secret&&!drafting)key(r,"文字编辑",()->{acceptInk();flush();editReturn=panel;selecting=false;panel="editor";draw();});
   if(!secret&&!drafting)key(r,"翻译",()->{
    flush();InputConnection ic=getCurrentInputConnection();CharSequence v=ic==null?null:ic.getSelectedText(0);
    dir=japanese?2:3;beginDraft(-1,v==null?"":v.toString());
   });
   if(!secret&&(!drafting||editing>=0)&&!panel.equals("faces"))keyw(r,"☺",()->switchPanel("faces"),.85f).setContentDescription("表情");
   keyw(r,"⌄",()->requestHideSelf(0),.85f).setContentDescription("收起键盘");
-  for(int i=0;i<r.getChildCount();i++)((TextView)r.getChildAt(i)).setAutoSizeTextTypeUniformWithConfiguration(9,((TextView)r.getChildAt(i)).length()==1?20:14,1,2);
+  for(int i=0;i<r.getChildCount();i++){
+   TextView t=(TextView)r.getChildAt(i);
+   ((LinearLayout.LayoutParams)t.getLayoutParams()).weight=1;
+   t.setGravity(Gravity.CENTER);t.setHorizontallyScrolling(false);t.setMaxLines(1);t.setPadding(0,0,0,0);
+   t.setAutoSizeTextTypeUniformWithConfiguration(6,t.length()==1?20:t.length()==4?12:14,1,2);
+  }
+
  }
  Pad activePad;
- LinearLayout inkChoices;
- String inkText="",inkSnapshot;
- int inkStart;
+ LinearLayout inkChoices,inkTools;
+ String inkText="";
  InputConnection inkHost;
- boolean composing;
- String pendingText;
- int pendingStart,pendingEnd;
+ int penCursor;
  void markInkPosition(){
-  pendingText=null;
-  if(drafting||!inkText.isEmpty())return;
-  InputConnection ic=getCurrentInputConnection();
-  ExtractedText e=ic==null?null:extract(ic);
-  if(e!=null&&e.text!=null){
-   pendingText=e.text.toString();pendingStart=e.startOffset+e.selectionStart;pendingEnd=e.startOffset+e.selectionEnd;
-  }
- }
- public void onUpdateSelection(int os,int oe,int ns,int ne,int cs,int ce){
-  super.onUpdateSelection(os,oe,ns,ne,cs,ce);
-  if(updatingInk||activePad==null||drafting||inkText.isEmpty()||inkStart<0)return;
-  if(ns!=ne||ne!=inkStart+inkText.length()){
-   ExtractedText now=inkHost==null?null:extract(inkHost);
-   if(now!=null&&(now.selectionStart!=now.selectionEnd||now.startOffset+now.selectionEnd!=inkStart+inkText.length()))finishInk();
-  }
+  inkHost=getCurrentInputConnection();penCursor=draftCursor;
  }
  void finishInk(){
-  InputConnection previousHost=composing?inkHost:null;
-  composing=false;pendingText=null;inkHost=null;inkText="";inkSnapshot=null;
-  if(previousHost!=null)previousHost.finishComposingText();
+  inkText="";inkHost=null;
   if(activePad!=null)activePad.clearInk();
-  if(inkChoices!=null)inkChoices.setVisibility(View.GONE);
+  if(inkChoices!=null){inkChoices.removeAllViews();inkChoices.setVisibility(View.GONE);inkTools.setVisibility(View.VISIBLE);}
  }
- ExtractedText extract(InputConnection ic){
-  ExtractedTextRequest req=new ExtractedTextRequest();req.hintMaxChars=4096;
-  return ic.getExtractedText(req,0);
- }
- boolean updatingInk;
- boolean replaceInk(String value){
-  updatingInk=true;
-  try{return applyInk(value);}finally{updatingInk=false;}
- }
- boolean applyInk(String value){
-  if(drafting){
-   if(inkText.isEmpty())inkStart=draftCursor;
-   else if(!draftText.equals(inkSnapshot)||draftCursor!=inkStart+inkText.length())return false;
-   draftText=draftText.substring(0,inkStart)+value+draftText.substring(draftCursor);
-   inkSnapshot=draftText;draftCursor=inkStart+value.length();showDraft();
-  }else{
-   InputConnection ic=getCurrentInputConnection();if(ic==null)return false;
-   ExtractedText e=extract(ic);
-   String expected=null;
-   if(inkText.isEmpty()){
-    if(value.isEmpty())return true;
-    if(pendingText!=null&&(e==null||e.text==null||!pendingText.equals(e.text.toString())||
-       pendingStart!=e.startOffset+e.selectionStart||pendingEnd!=e.startOffset+e.selectionEnd))return false;
-    inkHost=ic;
-    inkStart=e==null?-1:e.startOffset+Math.min(e.selectionStart,e.selectionEnd);
-    if(e!=null&&e.text!=null&&Math.min(e.selectionStart,e.selectionEnd)>=0&&Math.max(e.selectionStart,e.selectionEnd)<=e.text.length())
-     expected=e.text.toString().substring(0,Math.min(e.selectionStart,e.selectionEnd))+value+e.text.toString().substring(Math.max(e.selectionStart,e.selectionEnd));
-    composing=ic.setComposingText(value,1);
-    if(!composing&&!ic.commitText(value,1))return false;
-   }else{
-    if(ic!=inkHost||e==null||e.text==null||inkSnapshot==null||!inkSnapshot.equals(e.text.toString())||
-       e.selectionStart!=e.selectionEnd||e.startOffset+e.selectionEnd!=inkStart+inkText.length()||
-       inkStart<e.startOffset||!inkSnapshot.startsWith(inkText,inkStart-e.startOffset))return false;
-    int from=inkStart-e.startOffset;
-    expected=inkSnapshot.substring(0,from)+value+inkSnapshot.substring(from+inkText.length());
-    if(composing)ic.finishComposingText();
-    composing=false;
-    if(!ic.setSelection(inkStart,inkStart+inkText.length()))return false;
-    if(!ic.commitText(value,1))return false;
-   }
-   inkSnapshot=expected;
-   if(expected==null){
-    e=extract(ic);
-    if(e!=null&&e.text!=null){
-     inkSnapshot=e.text.toString();
-     if(inkStart<0)inkStart=e.startOffset+e.selectionEnd-value.length();
-    }
-   }
-  }
-  inkText=value;return true;
+ void acceptInk(){
+  String s=inkText;
+  boolean valid=drafting?penCursor==draftCursor:inkHost!=null&&inkHost==getCurrentInputConnection();
+  finishInk();
+  if(valid&&!s.isEmpty())send(s);
  }
  void handwriting(){
   topBar();
+  inkTools=(LinearLayout)root.getChildAt(root.getChildCount()-1);
   LinearLayout choices=inkChoices=row();choices.setVisibility(View.GONE);
   Pad pad=activePad=new Pad(this,items->{
    if(choices!=inkChoices||!choices.isAttachedToWindow())return;
    choices.removeAllViews();suggests=null;
-   if(items.isEmpty()){choices.setVisibility(View.GONE);return;}
-   if(!replaceInk(items.get(0))){finishInk();return;}
-   choices.setVisibility(View.VISIBLE);
+   if(items.isEmpty()){return;}
+   inkText=items.get(0);
+   inkTools.setVisibility(View.GONE);choices.setVisibility(View.VISIBLE);
    int count=items.get(0).length()>3?2:items.get(0).length()>1?4:6;
    for(int i=0;i<Math.min(count,items.size());i++){
     String s=items.get(i);
-    smallKey(choices,s,()->{replaceInk(s);finishInk();}).setAutoSizeTextTypeUniformWithConfiguration(9,18,1,2);
+    smallKey(choices,s,()->{inkText=s;acceptInk();}).setAutoSizeTextTypeUniformWithConfiguration(9,18,1,2);
    }
   });
   LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.HORIZONTAL);
-  body.addView(pad,new LinearLayout.LayoutParams(0,-1,1));
+  body.addView(pad,new LinearLayout.LayoutParams(0,-1,84));
   LinearLayout col=new LinearLayout(this);col.setOrientation(LinearLayout.VERTICAL);
-  body.addView(col,new LinearLayout.LayoutParams(dp(40),-1));
+  body.addView(col,new LinearLayout.LayoutParams(0,-1,16));
   Runnable erase=()->{
-   boolean pending=pad.hasInk()&&inkText.isEmpty();
+   boolean pending=pad.hasInk();
    finishInk();
    if(!pending)back();
   };
@@ -183,13 +153,13 @@ public class Keyboard extends InputMethodService {
   for(String s:new String[]{"，","。","@","？","！"}){
    final String p=s;slideCursor(keyv(col,p,()->{send(p);suggests=null;draw();}));
   }
-  root.addView(body,-1,dp(4*height()));
+  root.addView(body,-1,dp(5*height()));
   LinearLayout foot=row();
   keyw(foot,"符",()->{panel="sym";draw();},1f);
   keyw(foot,"123",()->{panel="num";draw();},1f);
   spaceKey(foot,2.2f,()->{send(" ");suggests=null;draw();});
   keyw(foot,"26键",()->{panel="keys";draw();},1.2f);
-  keyw(foot,drafting?"↵":"发送",()->{if(!raw.isEmpty())choose(raw,raw.length());else if(drafting)send("\n");else if(!sendDefaultEditorAction(true))sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);},1.3f);
+  keyw(foot,drafting?"↵":"发送",()->{acceptInk();if(!raw.isEmpty())choose(raw,raw.length());else if(drafting)send("\n");else if(!sendDefaultEditorAction(true))sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);},1.3f);
  }
  void translate(){
   if(!raw.isEmpty()){flush();draw();}
@@ -248,7 +218,7 @@ public class Keyboard extends InputMethodService {
    protected void onMeasure(int w,int h){
     super.onMeasure(w,h);
     if(land()||root==null||voice!=null)return;
-    View strip=panel.equals("ink")?inkChoices:candidateStrip;
+    View strip=panel.equals("ink")?null:candidateStrip;
     if(strip==null)return;
     int extra=dp(height())*(panel.equals("ink")?1:2);
     if(strip.getVisibility()!=GONE)extra-=strip.getMeasuredHeight();
@@ -268,25 +238,59 @@ public class Keyboard extends InputMethodService {
   draw();return host;
  }
  public boolean onEvaluateFullscreenMode(){return false;}
- void reset(){stopRepeat();finishInk();category=0;session++;if(voice!=null){voice.close();voice=null;}voicePartial="";if(translator!=null){translator.close();translator=null;cachedTranslator=null;}request++;raw=query="";suggests=null;drafting=false;draftText="";draftCursor=0;draftBox=null;panel="keys";selected.clear();rows.clear();offset=start=0;multi=confirm=shift=false;}
+ void reset(){cancelPaste();stopRepeat();finishInk();category=0;session++;if(voice!=null){voice.close();voice=null;}voicePartial="";if(translator!=null){translator.close();translator=null;cachedTranslator=null;}request++;raw=query="";suggests=null;drafting=false;draftText="";draftCursor=0;draftBox=null;panel="keys";selected.clear();rows.clear();offset=start=0;multi=confirm=shift=false;}
  public void onFinishInputView(boolean finishing){if(host!=null)host.removeCallbacks(hideLandMenu);landMenu=landAdjust=false;reset();if(root!=null)root.removeAllViews();super.onFinishInputView(finishing);}
  public void onStartInputView(EditorInfo info,boolean restarting){
   super.onStartInputView(info,restarting);reset();int c=info.inputType&15,v=info.inputType&4080;
   secret=(c==1&&(v==128||v==144||v==224))||(c==2&&v==16)||(info.imeOptions&EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)!=0;
-  numeric=c==2||c==3||c==4;if(numeric)panel="num";en=secret||v==InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS||v==InputType.TYPE_TEXT_VARIATION_URI;if(en)japanese=false;draw();
+  numeric=c==2||c==3||c==4;if(numeric)panel="num";en=secret||v==InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS||v==InputType.TYPE_TEXT_VARIATION_URI;rememberMode=!secret&&!numeric&&!en;
+  if(en)japanese=false;
+  if(rememberMode){
+   SharedPreferences p=getSharedPreferences("layout",0);
+   panel=p.getString("panel","keys");en=p.getBoolean("en",false);japanese=p.getBoolean("ja",false);
+  }
+  draw();
  }
  int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
  GradientDrawable roundField(){GradientDrawable g=new GradientDrawable();g.setCornerRadius(dp(16));g.setColor(0xffffffff);g.setStroke(dp(1),0xffc9d4e0);return g;}
  int height(){return land()?34:47;}
  LinearLayout row(){LinearLayout r=new LinearLayout(this);root.addView(r,-1,dp(height()));return r;}
  TextView key(LinearLayout r,String label,Runnable action){
-  TextView t=new TextView(this);t.setText(label);t.setTextSize(label.length()==1?19:14);t.setTextColor(0xff19283a);t.setGravity(17);t.setSingleLine();
+  boolean caps=label.equals("⇧")||label.equals("⬆");
+  boolean icon=caps||label.equals("↵")||label.equals("↶")||label.equals("⌄");
+  TextView t=icon?new TextView(this){
+   final android.graphics.Paint ink=new android.graphics.Paint(1);
+   final android.graphics.Path path=new android.graphics.Path();
+   protected void onDraw(android.graphics.Canvas c){
+    float u=Math.min(getWidth()/34f,getHeight()/34f)*(label.equals("↵")?.75f:1f);
+    ink.setColor(label.equals("↶")?0xff60656d:label.equals("⬆")?0xff19283a:0xff8b9aa8);ink.setStyle(android.graphics.Paint.Style.STROKE);
+    ink.setStrokeWidth((caps?1.25f:1.9f)*u);ink.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+    ink.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+    c.save();c.translate(getScrollX()+getWidth()/2f,getScrollY()+getHeight()/2f);path.reset();
+    if(caps){
+     if(label.equals("⬆"))ink.setStyle(android.graphics.Paint.Style.FILL_AND_STROKE);
+     path.moveTo(0,-10*u);path.lineTo(10.5f*u,0);path.lineTo(5*u,0);path.lineTo(5*u,10*u);
+     path.lineTo(-5*u,10*u);path.lineTo(-5*u,0);path.lineTo(-10.5f*u,0);path.close();
+    }else if(label.equals("⌄")){
+     path.moveTo(-10*u,-4*u);path.lineTo(0,5*u);path.lineTo(10*u,-4*u);
+    }else{
+     float y=label.equals("↵")?4*u:-4*u;
+     c.drawLine(-11*u,y,-5*u,y-6*u,ink);
+     c.drawLine(-11*u,y,-5*u,y+6*u,ink);
+     if(y>0){c.drawLine(-11*u,y,11*u,y,ink);c.drawLine(11*u,y,11*u,-8*u,ink);}
+     else{path.moveTo(-11*u,y);path.lineTo(5*u,y);path.quadTo(11*u,y,11*u,3*u);path.lineTo(11*u,8*u);}
+    }
+    c.drawPath(path,ink);c.restore();
+   }
+  }:new TextView(this);
+  if(icon)t.setContentDescription(label.equals("↵")?"回车":label);
+  t.setText(icon?" ":label);t.setTextSize(label.length()==1?19:14);t.setTextColor(0xff19283a);t.setGravity(17);t.setSingleLine();
   GradientDrawable bg=new GradientDrawable();bg.setCornerRadius(dp(7));bg.setColor(0xfffdfefe);
   t.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x441060ba),bg,null));
   LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-1,1);p.setMargins(dp(2),dp(2),dp(2),dp(2));r.addView(t,p);t.setOnClickListener(v->action.run());return t;
  }
  void send(String s){
-  finishInk();
+  if(!inkText.isEmpty())acceptInk();
   if(drafting){int c=Math.max(0,Math.min(draftCursor,draftText.length()));draftText=draftText.substring(0,c)+s+draftText.substring(c);draftCursor=c+s.length();showDraft();}
   else if(getCurrentInputConnection()!=null)getCurrentInputConnection().commitText(s,1);
  }
@@ -342,8 +346,15 @@ public class Keyboard extends InputMethodService {
  void draftHeader(){
   draftBox=new DraftField();root.addView(draftBox,-1,-2);showDraft();
   LinearLayout r=row();
-  for(int d:new int[]{-1,1}){
-   Runnable step=()->moveCursor(d);repeat(key(r,d<0?"◀":"▶",step),step);
+  for(int d:editing<0?new int[]{-1,1}:new int[]{-1,-2,2,1}){
+   Runnable step=()->{
+    if(Math.abs(d)==1){moveCursor(d);return;}
+    acceptInk();flush();
+    android.text.Layout l=draftBox==null?null:draftBox.getLayout();if(l==null)return;
+    int c=Math.min(draftCursor,l.getText().length()),line=l.getLineForOffset(c)+d/2;
+    if(line>=0&&line<l.getLineCount()){draftCursor=l.getOffsetForHorizontal(line,l.getPrimaryHorizontal(c));showDraft();}
+   };
+   repeat(key(r,d==-1?"◀":d==1?"▶":d==-2?"▲":"▼",step),step);
   }
   if(editing<0){
    keyw(r,DIR_LABEL[dir],()->{if(translator==null){flush();dir=(dir+1)%4;draw();}},1.6f);
@@ -469,6 +480,15 @@ public class Keyboard extends InputMethodService {
   slideCursor(t);
  }
  void line(String chars){LinearLayout r=row();for(char ch:chars.toCharArray())letter(r,String.valueOf(ch));}
+ void punct(LinearLayout row,String label,Runnable action,float weight){
+  TextView t=keyw(row,label,action,weight);
+  android.graphics.Rect b=new android.graphics.Rect();
+  t.getPaint().getTextBounds(label,0,label.length(),b);
+  android.graphics.Paint.FontMetrics f=t.getPaint().getFontMetrics();
+  int dx=Math.round(t.getPaint().measureText(label)-2*b.exactCenterX());
+  int dy=Math.round(f.ascent+f.descent-2*b.exactCenterY());
+  t.setIncludeFontPadding(false);t.setPadding(Math.max(dx,0),Math.max(dy,0),Math.max(-dx,0),Math.max(-dy,0));
+ }
  TextView keyw(LinearLayout r,String label,Runnable action,float w){
   TextView t=key(r,label,action);
   LinearLayout.LayoutParams p=(LinearLayout.LayoutParams)t.getLayoutParams();p.weight=w;t.setLayoutParams(p);return t;
@@ -497,8 +517,28 @@ public class Keyboard extends InputMethodService {
   LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,-1,w);p.setMargins(dp(2),dp(2),dp(2),dp(2));
   r.addView(t,p);
   t.setOnClickListener(v->action.run());
-  t.setContentDescription("空格");if(!secret)t.setOnLongClickListener(v->{listen("sym".equals(panel)||"ink".equals(panel)?"cn":null);return true;});
+  t.setContentDescription("空格");if(!secret)holdVoice(t,"sym".equals(panel)||"ink".equals(panel)?"cn":null);
   return t;
+ }
+ void holdVoice(TextView t,String lang){
+  t.setOnLongClickListener(v->{
+   if(voice!=null)return true;
+   acceptInk();flush();listen(lang);
+   if(voice!=null){
+    FrameLayout overlay=new FrameLayout(this);overlay.setBackgroundColor(0xffe2e7ed);
+    heard=new TextView(this);heard.setGravity(17);heard.setTextSize(20);heard.setTextColor(0xff163a5f);
+    heard.setText("正在听 · 松开结束");overlay.addView(heard,-1,-1);
+    host.addView(overlay,-1,-1);
+   }
+   return true;
+  });
+  t.setOnTouchListener((v,e)->{
+   if(voice!=null){
+    if(e.getActionMasked()==MotionEvent.ACTION_UP){voice.stop();if(heard!=null)heard.setText("识别中…");}
+    if(e.getActionMasked()==MotionEvent.ACTION_CANCEL){session++;voice.close();voice=null;draw();}
+   }
+   return false;
+  });
  }
  TextView keyv(LinearLayout col,String label,Runnable action){
   TextView t=new TextView(this);t.setText(label);t.setTextSize(label.length()==1?19:14);t.setTextColor(0xff19283a);t.setGravity(17);t.setSingleLine();
@@ -507,7 +547,7 @@ public class Keyboard extends InputMethodService {
   t.setIncludeFontPadding(false);t.setPadding(0,0,0,0);
   t.setTextSize(land()?14:18);
   t.setContentDescription(label);
-  if(land()){
+  {
    t.setText(" ");
    t.setBackground(new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
     t.getBackground(),new android.graphics.drawable.Drawable(){
@@ -524,7 +564,7 @@ public class Keyboard extends InputMethodService {
     }
    }));
   }
-  LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,0,1);p.setMargins(dp(2),dp(2),dp(2),dp(2));col.addView(t,p);t.setOnClickListener(v->action.run());return t;
+  LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,0,label.equals("⌫")?1.24f:1);p.setMargins(dp(2),dp(1),dp(2),dp(1));col.addView(t,p);t.setOnClickListener(v->action.run());return t;
  }
  void symKeys(String chars){LinearLayout r=row();for(char ch:chars.toCharArray()){String s=String.valueOf(ch);TextView t=key(r,s,()->{send(s);suggests=null;});slideCursor(t);}}
  Runnable cancelRepeat;
@@ -569,16 +609,117 @@ public class Keyboard extends InputMethodService {
   TextView dk=keyw(b,"⌫",this::back,1f);repeat(dk,this::back);
  }
  boolean englishSymbols;
+ String editReturn="keys";boolean selecting;
+ int anchor=-1,tip=-1;
+ void toggleSelection(){
+  InputConnection ic=getCurrentInputConnection();
+  if(ic==null)return;
+  if(selecting){
+   if(tip>=0)ic.setSelection(tip,tip);
+   selecting=false;
+  }else{
+   ExtractedText e=ic.getExtractedText(new ExtractedTextRequest(),0);
+   tip=anchor=e==null||e.selectionEnd<0?-1:e.startOffset+e.selectionEnd;
+   selecting=true;
+  }
+  draw();
+ }
+ void editorAction(int action){
+  InputConnection ic=getCurrentInputConnection();
+  if(ic!=null&&!ic.performContextMenuAction(action))toast("当前输入框不支持此操作");
+  if(selecting){selecting=false;draw();}
+ }
+ void stepEditor(int code){
+  InputConnection ic=getCurrentInputConnection();if(ic==null)return;
+  ExtractedText e=ic.getExtractedText(new ExtractedTextRequest(),0);
+  if(e==null||e.text==null||e.selectionStart<0||e.selectionEnd<0){
+   if(!selecting){sendDownUpKeyEvents(code);return;}
+   CharSequence before=ic.getTextBeforeCursor(65536,0),after=ic.getTextAfterCursor(65536,0);
+   if(before==null||after==null||before.length()>=65536){toast("无法定位光标");return;}
+   e=new ExtractedText();e.selectionStart=before.length();
+   CharSequence selected=ic.getSelectedText(0);
+   e.text=before.toString()+(selected==null?"":selected.toString())+after;
+   e.selectionEnd=e.text.length()-after.length();
+  }
+  String text=e.text.toString();int offset=e.startOffset;
+  int a=e.selectionStart,b=e.selectionEnd;
+  if(Math.max(a,b)>text.length())return;
+  if(selecting&&anchor<0)tip=anchor=b+offset;
+  int pos=selecting?tip-offset:b;
+  if(pos<0||pos>text.length())return;
+  int target=pos;
+  if(!selecting&&a!=b)target=code==19||code==21?Math.min(a,b):Math.max(a,b);
+  else if(code==21||code==22){
+   java.text.BreakIterator it=java.text.BreakIterator.getCharacterInstance();
+   it.setText(text);int n=code==21?it.preceding(pos):it.following(pos);
+   if(n!=-1)target=n;
+  }else{
+   int start=text.lastIndexOf('\n',pos-1)+1,end=text.indexOf('\n',pos);
+   if(code==19){
+    int prev=text.lastIndexOf('\n',start-2)+1;
+    target=start==0?0:Math.min(start-1,prev+pos-start);
+   }else{
+    int next=end<0?-1:text.indexOf('\n',end+1);
+    target=end<0?text.length():Math.min(next<0?text.length():next,end+1+pos-start);
+   }
+   if(target>0&&target<text.length()&&Character.isLowSurrogate(text.charAt(target)))target--;
+  }
+  int next=target+offset;
+  if(ic.setSelection(selecting?Math.min(anchor,next):next,selecting?Math.max(anchor,next):next))tip=next;
+  else toast("当前输入框不支持选区定位");
+ }
+ void arrow(LinearLayout r,String s,int code){
+  Runnable a=()->stepEditor(code);repeat(key(r,s,a),a);
+ }
+ void editor(){
+  LinearLayout title=row();
+  TextView heading=keyw(title,"文字编辑",()->{},4);heading.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);heading.setPadding(dp(16),0,0,0);heading.setTextSize(19);heading.setBackground(null);
+  TextView ret=key(title,"↶",()->{selecting=false;panel=editReturn;draw();});ret.setBackground(null);ret.setContentDescription("返回");
+  LinearLayout body=row();body.getLayoutParams().height=dp(5*height());
+  LinearLayout left=new LinearLayout(this),right=new LinearLayout(this);
+  left.setOrientation(1);right.setOrientation(1);
+  body.addView(left,new LinearLayout.LayoutParams(0,-1,84));body.addView(right,new LinearLayout.LayoutParams(0,-1,16));
+  GradientDrawable plate=new GradientDrawable();plate.setColor(0xffffffff);plate.setCornerRadius(dp(7));plate.setStroke(1,0xffd2d9e1);left.setBackground(plate);left.setClipToOutline(true);
+  for(int i=0;i<4;i++){
+   LinearLayout r=new LinearLayout(this);left.addView(r,new LinearLayout.LayoutParams(-1,0,1));
+   if(i==0||i==2){
+    r.addView(new View(this),new LinearLayout.LayoutParams(0,-1,1));
+    arrow(r,i==0?"↑":"↓",i==0?19:20);
+    r.addView(new View(this),new LinearLayout.LayoutParams(0,-1,1));
+   }
+   if(i==1){arrow(r,"←",21);key(r,selecting?"取消选择":"开始选择",this::toggleSelection);arrow(r,"→",22);}
+
+   if(i==3){key(r,"全选",()->editorAction(android.R.id.selectAll));key(r,"复制",()->editorAction(android.R.id.copy));}
+   for(int j=0;j<r.getChildCount();j++){
+    if(!(r.getChildAt(j) instanceof TextView))continue;
+    TextView t=(TextView)r.getChildAt(j);
+    GradientDrawable fill=new GradientDrawable();fill.setColor(0xffffffff);
+    if(i==3||i==1&&j==1){fill.setStroke(1,0xffd9dfe5);if(i==1){fill.setCornerRadius(dp(7));if(selecting)fill.setColor(0xffdbe7f6);}}
+    else{t.setTextSize(land()?20:29);t.setTextColor(selecting?0xff2875ff:0xff60656d);}
+    t.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x331060ba),fill,null));
+    ((LinearLayout.LayoutParams)t.getLayoutParams()).setMargins(0,0,0,0);
+   }
+   LinearLayout side=new LinearLayout(this);right.addView(side,new LinearLayout.LayoutParams(-1,0,1));
+   if(i==0){Runnable erase=()->{back();if(selecting){selecting=false;draw();}};repeat(key(side,"⌫",erase),erase);}
+   if(i==1)key(side,"剪切",()->editorAction(android.R.id.cut));
+   if(i==2)key(side,"粘贴",()->editorAction(android.R.id.paste));
+   if(i==3)key(side,"↵",()->send("\n"));
+  }
+ }
  void symPanel(){
   topBar();
   String chars=englishSymbols?",.?!;:'\"()[]{}<>/@#&*_+-=\\|$%~^":"，。？！、；：“”‘’（）【】《》…—·～￥$%@#&*_+-=\\/|<>";
+  for(char c:(englishSymbols?"「」『』℃°±×÷":"「」℃").toCharArray()){if(chars.length()%10==0)break;if(chars.indexOf(c)<0)chars+=c;}
   int cols=10;
   LinearLayout grid=new LinearLayout(this){
    protected void onMeasure(int w,int h){
-    int size=Math.min(dp(height()+4),MeasureSpec.getSize(w)/cols);
+    int size=MeasureSpec.getSize(w)/cols;
     for(int i=0;i<getChildCount();i++){
     LinearLayout row=(LinearLayout)getChildAt(i);row.getLayoutParams().height=size;
-    for(int j=0;j<row.getChildCount();j++)fixed((TextView)row.getChildAt(j),size);
+    for(int j=0;j<row.getChildCount();j++){
+     LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)row.getChildAt(j).getLayoutParams();
+     lp.setMargins(0,0,0,0);lp.width=size;lp.weight=0;
+    }
      row.getLayoutParams().width=cols*size;
     }
     super.onMeasure(w,h);
@@ -588,7 +729,9 @@ public class Keyboard extends InputMethodService {
   for(int i=0;i<chars.length();i+=cols){
    LinearLayout r=new LinearLayout(this);r.setWeightSum(cols);grid.addView(r,-1,dp(height()));
    for(int j=i;j<Math.min(i+cols,chars.length());j++){
-    String symbol=chars.substring(j,j+1);slideCursor(key(r,symbol,()->send(symbol)));
+    String symbol=chars.substring(j,j+1);TextView cell=key(r,symbol,()->send(symbol));
+    GradientDrawable bg=new GradientDrawable();bg.setColor(0xfffdfefe);bg.setStroke(1,0xffe2e7ed);
+    cell.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x441060ba),bg,null));slideCursor(cell);
    }
   }
   LinearLayout b=row();
@@ -616,7 +759,7 @@ public class Keyboard extends InputMethodService {
   LinearLayout b=row();
   keyw(b,"26键",()->{nine=false;draw();},1f);
   spaceKey(b,2.5f,()->{if(raw.isEmpty())send(" ");else{flush();draw();}});
-  keyw(b,"↵",()->{if(!raw.isEmpty())choose(raw,raw.length());else if(drafting)send("\n");else if(!sendDefaultEditorAction(true))sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);},1f);
+  keyw(b,"↵",()->{acceptInk();if(!raw.isEmpty())choose(raw,raw.length());else if(drafting)send("\n");else if(!sendDefaultEditorAction(true))sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);},1f);
  }
  boolean land(){return getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;}
  int lastRootHeight;
@@ -662,7 +805,7 @@ public class Keyboard extends InputMethodService {
    landWidth=sw-side*2;root.getLayoutParams().width=landWidth;root.requestLayout();
   }
   // Reserve only the missing rows above the keys. Keep the lower edge anchored.
-  View strip=panel.equals("ink")?inkChoices:candidateStrip;
+  View strip=panel.equals("ink")?null:candidateStrip;
   int reserve=0;
   if(strip!=null&&strip.getParent()==root){
    reserve=dp(height())*(panel.equals("ink")?1:2);
@@ -795,14 +938,18 @@ public class Keyboard extends InputMethodService {
    out.touchableRegion.union(new android.graphics.Rect(x,y,x+v.getWidth(),y+(v==root?landHeight:v.getHeight())));
   }
  }
+ boolean rememberMode;
  void draw(){
-  stopRepeat();finishInk();activePad=null;inkChoices=null;
+  if(rememberMode&&!drafting&&(panel.equals("ink")||panel.equals("keys")||panel.equals("num")||panel.equals("sym")))
+   getSharedPreferences("layout",0).edit().putString("panel",panel).putBoolean("en",en).putBoolean("ja",japanese).apply();
+  stopRepeat();acceptInk();activePad=null;inkChoices=null;
   if(!land())lastRootHeight=0;
   applyLand();
   if(land())rebuildLandChrome();
   else while(host.getChildCount()>1)host.removeViewAt(host.getChildCount()-1);
   root.removeAllViews();heard=null;draftBox=null;candidateStrip=null;
   if(drafting&&voice==null)draftHeader();
+  if(panel.equals("editor")){editor();return;}
   if(panel.equals("clips")){clipPanel();return;}
   if(voice==null&&panel.equals("ink")){handwriting();return;}
   if(voice==null&&panel.equals("num")){numPanel();return;}
@@ -835,17 +982,29 @@ public class Keyboard extends InputMethodService {
   keyw(zr,shift?"⬆":"⇧",()->{if(!raw.isEmpty())return;shift=!shift;en=true;japanese=false;draw();},1.5f);
   for(char ch:"zxcvbnm".toCharArray())letter(zr,String.valueOf(ch));
   TextView del=keyw(zr,"⌫",this::back,1.5f);repeat(del,this::back);
-  LinearLayout foot=row();
+  LinearLayout foot=new LinearLayout(this){
+   protected void onLayout(boolean changed,int l,int t,int r,int b){
+    super.onLayout(changed,l,t,r,b);
+    if(getChildCount()!=7||zr.getChildCount()!=9)return;
+    for(int i=0;i<7;i++){
+     View child=getChildAt(i);
+     int x=zr.getChildAt(i<=3?i:i+2).getLeft();
+     int end=zr.getChildAt(i<3?i:i+2).getRight();
+     child.layout(x,child.getTop(),end,child.getBottom());
+    }
+   }
+  };
+  root.addView(foot,-1,dp(height()));
   keyw(foot,"123",()->{flush();panel="num";draw();},1f);
   keyw(foot,"符",()->{flush();panel="sym";draw();},1f);
-  keyw(foot,japanese?"、":en?",":"，",()->{flush();send(japanese?"、":en?", ":"，");suggests=null;draw();},1f);
+  punct(foot,japanese?"、":en?",":"，",()->{flush();send(japanese?"、":en?",":"，");suggests=null;draw();},1f);
   spaceKey(foot,2.6f,()->{if(raw.isEmpty())send(" ");else{flush();draw();}});
-  keyw(foot,en?".":"。",()->{flush();send(japanese?"。":en?". ":"。");suggests=null;draw();},1f);
+  punct(foot,en?".":"。",()->{flush();send(japanese?"。":en?".":"。");suggests=null;draw();},1f);
   keyw(foot,japanese?"日":en?"英":"中",()->{
    flush();suggests=null;numeric=shift=false;
    if(japanese){japanese=false;en=false;}else if(en){en=false;japanese=true;}else en=true;draw();
   },1f);
-  keyw(foot,"↵",()->{if(!raw.isEmpty())choose(raw,raw.length());else if(drafting)send("\n");else if(!sendDefaultEditorAction(true))sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);},1f).setTextSize(24);
+  keyw(foot,"↵",()->{acceptInk();if(!raw.isEmpty())choose(raw,raw.length());else if(drafting)send("\n");else if(!sendDefaultEditorAction(true))sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);},1f).setTextSize(24);
  }
  void flush(){
   while(!raw.isEmpty()){
@@ -862,7 +1021,7 @@ public class Keyboard extends InputMethodService {
  Map<Long,Integer> ranks=new HashMap<>();
  void refresh(){
   int token=++request,skip=offset,kind=category;String filter=query;confirm=false;rows.clear();draw();
-  db.execute(()->{Map<Long,Integer> numbers=new HashMap<>();Map<Long,String> result=clips.page(filter,skip,kind,numbers);new android.os.Handler(getMainLooper()).post(()->{if(token==request){rows=result;ranks=numbers;if(panel.equals("clips"))draw();}});});
+  clipTask(()->{Map<Long,Integer> numbers=new HashMap<>();Map<Long,String> result=clips.page(filter,skip,kind,numbers);new android.os.Handler(getMainLooper()).post(()->{if(token==request){rows=result;ranks=numbers;if(panel.equals("clips"))draw();}});});
  }
  void beginDraft(long id,String value){
   raw="";start=0;suggests=null;
@@ -871,12 +1030,13 @@ public class Keyboard extends InputMethodService {
  void finishDraft(boolean save){
   String value=draftText;long id=editing;
   if(save&&(!raw.isEmpty()||id!=0&&value.isEmpty())){Toast.makeText(this,"请先选字或输入内容",0).show();return;}
-  if(save){if(id==0)query=value;else{if(selected.containsKey(id))selected.put(id,value);db.execute(()->clips.edit(id,value));}offset=0;}
+  if(save){if(id==0)query=value;else{if(selected.containsKey(id))selected.put(id,value);clipTask(()->clips.edit(id,value));}offset=0;}
   drafting=false;draftText="";draftBox=null;raw="";panel="clips";refresh();
  }
  void redrawClips(){
   int y=clipScroll.getScrollY();draw();ScrollView next=clipScroll;next.post(()->next.scrollTo(0,y));
  }
+ TextView lineBody(LinearLayout r){return (TextView)r.getChildAt(1);}
  void clipPanel(){
   LinearLayout r=row();
   if(drafting){
@@ -895,7 +1055,7 @@ public class Keyboard extends InputMethodService {
    confirm=false;redrawClips();
   });
   LinearLayout filters=row();
-  String[] labels={"全部","地址","链接","邮箱","密码/密钥","其他"};
+  String[] labels={"全部","路径","链接","邮箱","密码/密钥","其他"};
   for(int i=0;i<labels.length;i++){
    int index=i;
    TextView tab=keyw(filters,labels[i],()->{category=index;offset=0;refresh();},i==4?2:1);
@@ -907,7 +1067,14 @@ public class Keyboard extends InputMethodService {
    if(++count>20)break;long id=item.getKey();String text=item.getValue();LinearLayout line=new LinearLayout(this);box.addView(line,-1,-2);
    TextView number=new TextView(this);number.setGravity(17);number.setText(String.valueOf(ranks.get(id)));
    number.setTextSize(12);line.addView(number,dp(36),-1);line.setMinimumHeight(dp(46));
-   TextView body=key(line,text,()->{if(drafting){send(text);panel="keys";draw();return;}if(!multi){send(text);return;}if(selected.containsKey(id))selected.remove(id);else selected.put(id,text);confirm=false;redrawClips();});
+   TextView body=key(line,text,()->{if(drafting){send(text);panel="keys";draw();return;}if(!multi){tapClip(id,text,lineBody(line));return;}if(selected.containsKey(id))selected.remove(id);else selected.put(id,text);confirm=false;redrawClips();});
+   body.setOnLongClickListener(v->{cancelPaste();
+    PopupMenu menu=new PopupMenu(this,v);
+    menu.getMenu().add("删除").setOnMenuItemClickListener(mi->{
+     selected.remove(id);clipTask(()->clips.remove(Collections.singleton(id)));offset=0;refresh();return true;
+    });
+    menu.show();return true;
+   });
    body.setGravity(19);body.setPadding(dp(8),dp(4),dp(5),dp(4));body.setTextSize(15);body.setSingleLine(false);((LinearLayout.LayoutParams)body.getLayoutParams()).weight=5;
    if(selected.containsKey(id))body.setBackgroundColor(0xffb0d6ff);
    if(!drafting&&!multi){
@@ -919,7 +1086,7 @@ public class Keyboard extends InputMethodService {
   LinearLayout b=row();if(offset>0)key(b,"上一页",()->{offset-=20;refresh();});if(rows.size()>20)key(b,"下一页",()->{offset+=20;refresh();});
   if(!drafting&&multi&&!selected.isEmpty()){
    key(b,"粘贴 "+selected.size(),()->{send(String.join("\n",selected.values()));selected.clear();multi=false;draw();});
-   key(b,confirm?"确认删除":"删除 "+selected.size(),()->{if(!confirm){confirm=true;draw();return;}List<Long> ids=new ArrayList<>(selected.keySet());db.execute(()->clips.remove(ids));selected.clear();multi=false;offset=0;refresh();});
+   key(b,confirm?"确认删除":"删除 "+selected.size(),()->{if(!confirm){confirm=true;draw();return;}List<Long> ids=new ArrayList<>(selected.keySet());clipTask(()->clips.remove(ids));selected.clear();multi=false;offset=0;refresh();});
   }
  }
 }
